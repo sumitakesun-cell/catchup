@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+  <title>キャッチアップ</title>
+  <meta name="description" content="WIRED.jpの記事をSlackのキャッチアップのようにスワイプで消化するアプリ">
+  <meta name="theme-color" content="#613cc7">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="キャッチアップ">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app">
+    <header id="topbar"></header>
+    <main id="view">
+      <div class="loading"><div class="spinner"></div><p>記事を読み込んでいます…</p></div>
+    </main>
+    <nav id="tabbar">
+      <button data-act="tab" data-tab="catchup"><span class="ti">📥</span><span class="tl">キャッチアップ</span><span class="badge" id="b-catchup"></span></button>
+      <button data-act="tab" data-tab="saved"><span class="ti">🔖</span><span class="tl">保存済み</span><span class="badge" id="b-saved"></span></button>
+      <button data-act="tab" data-tab="archive"><span class="ti">🗂️</span><span class="tl">アーカイブ</span></button>
+    </nav>
+  </div>
+  <div id="backdrop" data-act="close-sheet"></div>
+  <section id="sheet" role="dialog" aria-modal="true"></section>
+  <div id="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>
