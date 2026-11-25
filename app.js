@@ -6,7 +6,6 @@
   'use strict';
 
   // ---------- 定数 ----------
-  var DEFAULT_SHEET_CSV = 'https://docs.google.com/spreadsheets/d/1qvfv1lmEd3fOzrDtumNNDnzWgAoX_UJqKnhvebKdnI0/export?format=csv&gid=1330171518';
   var CHANNELS = [
     { id: 'all', title: 'すべて', emoji: '📰', color: '#613cc7' },
     { id: 'business', title: 'Business', emoji: '💼', color: '#0a84ff' },
@@ -43,7 +42,7 @@
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) { toast('端末への保存に失敗しました（容量不足の可能性）'); }
   }
 
-  var prefs = Object.assign({ mode: 'cards', sort: 'new', hidePR: false, source: '', a2hsDismissed: false }, load('cu.prefs', {}));
+  var prefs = Object.assign({ mode: 'cards', sort: 'new', hidePR: false, api: '', a2hsDismissed: false }, load('cu.prefs', {}));
   var states = load('cu.states', {}); // url -> { s: 'read'|'saved'|'unread', m: memo, t: time }
   var fresh = {}; // 新着URL
   var undoStack = [];
@@ -51,13 +50,15 @@
   var byUrl = {};
   var usingRemote = false;
   var lastUpdated = load('cu.updated', null);
+  var pending = load('cu.pending', {}); // スプレッドシートへ未送信の変更 url -> state
+  var sync = { pulling: false, pushing: false, last: load('cu.synced', 0), error: null, timer: null, warned: false };
 
   var ui = {
     tab: 'catchup', ch: 'all', range: 'all', tag: null,
     expanded: null, tlLimit: PAGE, enterAnim: false,
     savedQ: '', savedLimit: PAGE,
     archScope: 'read', archQ: '', archTag: null, archLimit: PAGE,
-    busy: false, refreshing: false
+    busy: false
   };
 
   function savePrefs() { store('cu.prefs', prefs); }
@@ -147,94 +148,12 @@
     articles.forEach(function (a) { byUrl[a.url] = a; });
   }
 
-  // ---------- 読み込み（CSV / JSON） ----------
-  var COLS = {
-    date: ['公開日', 'published_at', 'date'], title: ['タイトル', 'title'], theme: ['テーマ', 'theme'],
-    tags: ['タグ', 'tags'], gist: ['要旨', 'gist'], summary: ['要約', 'summary'], url: ['url', 'link'], memo: ['メモ', 'memo']
-  };
-  var FALLBACK = { date: 0, title: 1, theme: 2, tags: 3, gist: 4, summary: 5, url: 6, memo: 7 };
-
-  function parseCSV(text) {
-    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
-    var rows = [], row = [], field = '', q = false;
-    for (var i = 0; i < text.length; i++) {
-      var c = text[i];
-      if (q) {
-        if (c === '"') { if (text[i + 1] === '"') { field += '"'; i++; } else q = false; }
-        else field += c;
-      } else if (c === '"') q = true;
-      else if (c === ',') { row.push(field); field = ''; }
-      else if (c === '\n' || c === '\r') {
-        if (c === '\r' && text[i + 1] === '\n') i++;
-        row.push(field); rows.push(row); row = []; field = '';
-      } else field += c;
-    }
-    if (field || row.length) { row.push(field); rows.push(row); }
-    return rows;
-  }
-
-  function fromRows(rows) {
-    if (!rows.length) return [];
-    var head = rows[0].map(function (h) { return String(h).trim().toLowerCase(); });
-    var hasHead = head.indexOf('url') >= 0 || head.indexOf('タイトル') >= 0 || head.indexOf('title') >= 0;
-    var idx = {};
-    Object.keys(COLS).forEach(function (k) {
-      idx[k] = FALLBACK[k];
-      if (hasHead) {
-        for (var j = 0; j < COLS[k].length; j++) {
-          var p = head.indexOf(COLS[k][j].toLowerCase());
-          if (p >= 0) { idx[k] = p; break; }
-        }
-      }
-    });
-    return (hasHead ? rows.slice(1) : rows).map(function (r) {
-      function col(k) { var v = r[idx[k]]; return v == null ? '' : String(v); }
-      return makeArticle({
-        published_at: col('date'), title: col('title'), theme: col('theme'), tags: col('tags'),
-        gist: col('gist'), summary: col('summary'), url: col('url'), memo: col('memo')
-      });
-    }).filter(Boolean);
-  }
-
-  function fromObj(d) {
-    function pick(keys) {
-      for (var i = 0; i < keys.length; i++) {
-        if (d[keys[i]] != null) return d[keys[i]];
-        for (var k in d) if (k.toLowerCase() === keys[i].toLowerCase()) return d[k];
-      }
-      return '';
-    }
-    return makeArticle({
-      published_at: pick(COLS.date), title: pick(COLS.title), theme: pick(COLS.theme), tags: pick(COLS.tags),
-      gist: pick(COLS.gist), summary: pick(COLS.summary), url: pick(['URL'].concat(COLS.url)), memo: pick(COLS.memo)
-    });
-  }
-
-  function fromJSON(obj) {
-    if (Array.isArray(obj)) {
-      if (!obj.length) return [];
-      if (Array.isArray(obj[0])) return fromRows(obj);
-      return obj.map(fromObj).filter(Boolean);
-    }
-    if (obj && typeof obj === 'object') {
-      var keys = ['articles', 'values', 'data', 'items', 'rows'];
-      for (var i = 0; i < keys.length; i++) if (obj[keys[i]]) return fromJSON(obj[keys[i]]);
-    }
-    throw new Error('データ形式を読み取れませんでした（CSV または JSON に対応）');
-  }
-
-  function parseAny(text) {
-    var t = text.trim();
-    if (t[0] === '{' || t[0] === '[') return fromJSON(JSON.parse(t));
-    if (t[0] === '<') throw new Error('CSV/JSONではなくWebページが返されました。スプレッドシートの共有設定（リンクを知っている全員が閲覧可、またはウェブに公開）を確認してください。');
-    return fromRows(parseCSV(text));
-  }
-
+  // ---------- 記事データ（同梱 / 前回取得分） ----------
   function loadBundled() {
-    return fetch('articles.json').then(function (r) {
-      if (!r.ok) throw new Error('articles.json を読み込めませんでした');
-      return r.json();
-    }).then(function (list) { return list.map(makeArticle).filter(Boolean); });
+    return fetch('articles.json', { cache: 'no-cache' }).then(function (r) {
+      if (!r.ok) return [];
+      return r.json().then(function (list) { return list.map(makeArticle).filter(Boolean); });
+    }).catch(function () { return []; });
   }
 
   function loadRemoteCache() {
@@ -254,29 +173,152 @@
     }).catch(function () {});
   }
 
-  function refresh() {
-    var url = (prefs.source || '').trim();
-    if (!/^https?:\/\//i.test(url)) { toast('設定でデータソースのURLを入力してください'); return Promise.resolve(); }
-    if (ui.refreshing) return Promise.resolve();
-    ui.refreshing = true; renderSheetIfSettings();
-    return fetch(url, { cache: 'no-store' })
-      .then(function (r) { if (!r.ok) throw new Error('取得に失敗しました（HTTP ' + r.status + '）'); return r.text(); })
-      .then(function (text) {
-        var list = parseAny(text);
-        if (!list.length) throw new Error('記事が0件でした。列名（公開日・タイトル・テーマ・タグ・要旨・要約・URL・メモ）を確認してください。');
-        var n = 0;
-        list.forEach(function (a) { if (!byUrl[a.url]) { fresh[a.url] = 1; n++; } });
-        setArticles(list);
-        usingRemote = true;
-        lastUpdated = Date.now(); store('cu.updated', lastUpdated);
-        toast(n ? '新着 ' + n + '件を取り込みました' : '最新の状態です（' + list.length + '件）');
-        return saveRemoteCache(list);
+  // ---------- スプレッドシート同期（Google Apps Script） ----------
+  function isApiUrl(u) { return /^https:\/\/script\.google(usercontent)?\.com\//.test(String(u || '').trim()); }
+
+  function apiGet(action) {
+    var url = prefs.api + (prefs.api.indexOf('?') >= 0 ? '&' : '?') + 'action=' + action + '&_=' + Date.now();
+    return fetch(url, { cache: 'no-store' }).then(apiJson);
+  }
+  function apiPost(payload) {
+    // text/plain で送ると Apps Script でも CORS のプリフライトが発生しない
+    return fetch(prefs.api, {
+      method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify(payload)
+    }).then(apiJson);
+  }
+  function apiJson(r) {
+    if (!r.ok) throw new Error('通信エラー（HTTP ' + r.status + '）');
+    return r.text().then(function (t) {
+      var d;
+      try { d = JSON.parse(t); } catch (e) {
+        throw new Error('連携URLの応答を読めません。デプロイ時の「アクセスできるユーザー」を「全員」にしてください。');
+      }
+      if (!d.ok) throw new Error(d.error || 'スプレッドシート側でエラーが発生しました');
+      return d;
+    });
+  }
+  function netMessage(e) {
+    var m = e && e.message;
+    return !m || m === 'Failed to fetch' || m === 'Load failed' || /NetworkError/.test(m)
+      ? 'スプレッドシートに接続できませんでした（オフライン、またはURLの誤り）' : m;
+  }
+
+  function markDirty(url) {
+    if (!states[url]) return;
+    pending[url] = Object.assign({}, states[url]);
+    store('cu.pending', pending);
+    schedulePush();
+  }
+  function pendingCount() { return Object.keys(pending).length; }
+
+  function schedulePush(delay) {
+    if (!prefs.api) return;
+    clearTimeout(sync.timer);
+    sync.timer = setTimeout(push, delay == null ? 1200 : delay);
+  }
+
+  function push() {
+    if (!prefs.api || sync.pushing) return Promise.resolve();
+    var urls = Object.keys(pending);
+    if (!urls.length) return Promise.resolve();
+    var sent = {};
+    var changes = urls.map(function (u) { sent[u] = pending[u].t; return Object.assign({ url: u }, pending[u]); });
+    sync.pushing = true;
+    return apiPost({ action: 'save', changes: changes })
+      .then(function () {
+        urls.forEach(function (u) { if (pending[u] && pending[u].t === sent[u]) delete pending[u]; });
+        store('cu.pending', pending);
+        sync.error = null; sync.last = Date.now(); store('cu.synced', sync.last);
       })
-      .catch(function (e) {
-        toast(e && e.message && e.message !== 'Failed to fetch' && e.message !== 'Load failed'
-          ? e.message : '取得できませんでした。URLと共有設定（CORS）を確認してください。');
+      .catch(function (e) { syncFailed(e); })
+      .then(function () {
+        sync.pushing = false;
+        renderSheetIfSettings();
+        if (!sync.error && pendingCount()) schedulePush(300);
+      });
+  }
+
+  // 送信できずに閉じられても、次回起動時に未送信分を再送します
+  function beaconPush() {
+    if (!prefs.api || !pendingCount() || !navigator.sendBeacon) return;
+    var changes = Object.keys(pending).map(function (u) { return Object.assign({ url: u }, pending[u]); });
+    try { navigator.sendBeacon(prefs.api, new Blob([JSON.stringify({ action: 'save', changes: changes })], { type: 'text/plain' })); } catch (e) { /* noop */ }
+  }
+
+  function syncFailed(e) {
+    sync.error = netMessage(e);
+    if (!sync.warned) { sync.warned = true; toast(sync.error); }
+  }
+
+  // スプレッドシートの状態と端末の状態を突き合わせる（新しい方を採用）
+  function mergeStates(remote) {
+    var changed = false;
+    Object.keys(remote).forEach(function (url) {
+      var r = remote[url], l = states[url];
+      if (!l || (r.t || 0) > (l.t || 0)) {
+        states[url] = { s: r.s, m: r.m || '', t: r.t || 0 };
+        if (pending[url]) delete pending[url];
+        changed = true;
+      }
+    });
+    Object.keys(states).forEach(function (url) {
+      var r = remote[url], l = states[url];
+      if (!r || (l.t || 0) > (r.t || 0)) pending[url] = Object.assign({}, l);
+    });
+    store('cu.pending', pending);
+    if (changed) store('cu.states', states);
+    return changed;
+  }
+
+  function pull(withArticles) {
+    if (!prefs.api || sync.pulling) return Promise.resolve(false);
+    sync.pulling = true;
+    renderSheetIfSettings();
+    return apiGet(withArticles ? 'all' : 'states')
+      .then(function (d) {
+        if (withArticles && Array.isArray(d.articles)) {
+          var list = d.articles.map(makeArticle).filter(Boolean);
+          if (list.length) {
+            if (articles.length) list.forEach(function (a) { if (!byUrl[a.url]) fresh[a.url] = 1; });
+            setArticles(list);
+            usingRemote = true;
+            lastUpdated = Date.now(); store('cu.updated', lastUpdated);
+            saveRemoteCache(list);
+          }
+        }
+        if (d.states) mergeStates(d.states);
+        sync.error = null; sync.last = Date.now(); store('cu.synced', sync.last);
+        return true;
       })
-      .then(function () { ui.refreshing = false; render(); renderSheetIfSettings(); });
+      .catch(function (e) { syncFailed(e); return false; })
+      .then(function (ok) {
+        sync.pulling = false;
+        if (articles.length) render(); else renderOnboarding();
+        renderSheetIfSettings();
+        if (ok) schedulePush(0);
+        return ok;
+      });
+  }
+
+  function connect(url) {
+    url = String(url || '').trim();
+    if (!isApiUrl(url)) { toast('Apps Script のウェブアプリURL（https://script.google.com/…/exec）を貼り付けてください'); return; }
+    prefs.api = url; savePrefs();
+    sync.warned = false;
+    toast('スプレッドシートに接続しています…');
+    pull(true).then(function (ok) {
+      if (ok) toast('接続しました（記事 ' + articles.length + '件）。未読・保存・メモが同期されます');
+      else { toast(sync.error || '接続できませんでした'); }
+    });
+  }
+
+  function syncLabel() {
+    if (!prefs.api) return '未接続';
+    if (sync.pulling || sync.pushing) return '同期中…';
+    if (sync.error) return '⚠️ ' + sync.error;
+    var n = pendingCount();
+    if (n) return '未送信 ' + n + '件（自動で再送します）';
+    return sync.last ? '同期済み（' + new Date(sync.last).toLocaleTimeString('ja-JP', { hour: '2-digit', minute: '2-digit' }) + '）' : '接続済み';
   }
 
   // ---------- 状態 ----------
@@ -298,21 +340,23 @@
     undoStack.push(batch);
     if (undoStack.length > 50) undoStack.shift();
     saveStates();
+    batch.forEach(function (b) { markDirty(b.url); });
     return batch.length;
   }
   function setMemo(a, text) {
-    var cur = states[a.url] || { s: 'unread', t: Date.now() };
-    states[a.url] = Object.assign({}, cur, { m: text });
+    var cur = states[a.url] || { s: 'unread' };
+    states[a.url] = Object.assign({}, cur, { m: text, t: Date.now() });
     saveStates();
+    markDirty(a.url);
   }
   function undo() {
     var batch = undoStack.pop();
     if (!batch) return;
     batch.forEach(function (e) {
       var memo = memoOf({ url: e.url });
-      if (e.prev) states[e.url] = Object.assign({}, e.prev, { m: memo || e.prev.m || '' });
-      else if (memo) states[e.url] = { s: 'unread', m: memo, t: Date.now() };
-      else delete states[e.url];
+      var prevStatus = e.prev ? e.prev.s : 'unread';
+      states[e.url] = { s: prevStatus || 'unread', m: memo || (e.prev && e.prev.m) || '', t: Date.now() };
+      markDirty(e.url);
     });
     saveStates();
     toast(batch.length === 1 ? '元に戻しました' : batch.length + '件を元に戻しました');
@@ -456,7 +500,12 @@
           (n ? '<span class="n">' + (n > 999 ? '999+' : n) + '</span>' : '') + '</button>';
       }).join('') + '</div>' +
       (chips ? '<div class="chips">' + chips + '</div>' : '') +
-      '</section>' + a2hsHTML();
+      '</section>' + syncHintHTML() + a2hsHTML();
+  }
+
+  function syncHintHTML() {
+    if (prefs.api || prefs.syncHintDismissed) return '';
+    return '<div class="a2hs"><span>☁️</span><p>スプレッドシートと連携すると、記事が自動で最新になり、未読・保存・メモを全端末で同期できます。<button class="linkbtn" data-act="open-settings" style="display:inline">設定する</button></p><button data-act="hint-x" aria-label="閉じる">✕</button></div>';
   }
 
   function a2hsHTML() {
@@ -756,15 +805,17 @@
   function settingsHTML() {
     var saved = byRecent('saved').length, read = byRecent('read').length;
     return '<div class="sheet-head"><span></span><h2>設定</h2><button data-act="close-sheet">完了</button></div>' +
-      '<div class="gtitle">データソース</div><div class="group">' +
-      '<div class="kv"><span>記事数</span><span>' + articles.length + '件</span></div>' +
-      '<div class="kv"><span>データ</span><span>' + (usingRemote ? 'URLから取得' : 'アプリ同梱（2026-11-20時点）') + '</span></div>' +
-      (lastUpdated && usingRemote ? '<div class="kv"><span>最終更新</span><span>' + new Date(lastUpdated).toLocaleString('ja-JP') + '</span></div>' : '') +
-      '<div><input class="textin" id="src" type="url" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="CSV / JSON の URL" value="' + esc(prefs.source) + '"></div>' +
-      '<button class="link" data-act="src-default">元スプレッドシートのCSV書き出しURLを入力</button>' +
-      '<button class="link" data-act="refresh">' + (ui.refreshing ? '読み込み中…' : '今すぐ再読み込み') + '</button>' +
-      (usingRemote ? '<button class="link" data-act="use-bundled">同梱データに戻す</button>' : '') +
-      '</div><p class="note">スプレッドシートを「リンクを知っている全員が閲覧可」にするか「ウェブに公開（CSV）」したURL、または Google Apps Script のWebアプリURL（JSON）を指定すると、最新の記事を取り込めます。未読・保存・メモは記事URLをキーに保存されるので消えません。</p>' +
+      '<div class="gtitle">スプレッドシート連携</div><div class="group">' +
+      '<div class="kv"><span>状態</span><span>' + esc(syncLabel()) + '</span></div>' +
+      '<div class="kv"><span>記事数</span><span>' + articles.length + '件' + (usingRemote ? '' : '（同梱データ）') + '</span></div>' +
+      (prefs.api
+        ? '<button class="link" data-act="sync-now">' + (sync.pulling ? '同期中…' : '今すぐ同期（記事も再取得）') + '</button>' +
+          '<button class="link red" data-act="disconnect">連携を解除</button>'
+        : '<div><input class="textin" id="api-in" type="url" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="https://script.google.com/macros/s/…/exec"></div>' +
+          '<button class="link" data-act="connect">接続する</button>') +
+      '</div><p class="note">' + (prefs.api
+        ? '起動時と、アプリに戻ったときに自動で同期します。未読・既読・保存・メモはスプレッドシートの「アプリ状態」シートに保存され、iPhone・iPad・PCで共有されます。記事はスプレッドシートに行を足すだけで反映されます。'
+        : 'スプレッドシートの「拡張機能 → Apps Script」で公開したウェブアプリのURLを貼り付けると、記事の自動取得と、未読・保存・メモの全端末同期が有効になります。') + '</p>' +
       '<div class="gtitle">表示</div><div class="group">' +
       '<button class="opt' + (prefs.mode === 'cards' ? ' on' : '') + '" data-act="set-mode" data-mode="cards">カードモード</button>' +
       '<button class="opt' + (prefs.mode === 'timeline' ? ' on' : '') + '" data-act="set-mode" data-mode="timeline">タイムラインモード</button>' +
@@ -911,16 +962,20 @@
           setStatus(olds, 'read'); toast(olds.length + '件を既読にしました'); renderSheetIfSettings(); render();
         }
         break;
-      case 'src-default':
-        prefs.source = DEFAULT_SHEET_CSV; savePrefs(); renderSheetIfSettings(); break;
-      case 'refresh':
-        var src = document.getElementById('src'); if (src) { prefs.source = src.value.trim(); savePrefs(); }
-        refresh(); break;
-      case 'use-bundled':
-        store('cu.remote', false);
-        if (window.caches) caches.delete('catchup-data');
-        loadBundled().then(function (list) { setArticles(list); usingRemote = false; toast('同梱データ（' + list.length + '件）に戻しました'); render(); renderSheetIfSettings(); });
+      case 'connect':
+        var inp = document.getElementById('api-in') || document.getElementById('api-onb');
+        connect(inp ? inp.value : '');
         break;
+      case 'sync-now':
+        sync.warned = false; pull(true).then(function (ok) { if (ok) toast('同期しました'); }); break;
+      case 'disconnect':
+        if (confirm('スプレッドシート連携を解除しますか？\n（スプレッドシート側のデータは消えません）')) {
+          prefs.api = ''; savePrefs(); pending = {}; store('cu.pending', pending); sync.error = null;
+          toast('連携を解除しました'); renderSheetIfSettings();
+        }
+        break;
+      case 'open-settings': openSheet('settings', settingsHTML()); break;
+      case 'hint-x': prefs.syncHintDismissed = true; savePrefs(); renderView(); break;
       case 'export':
         var blob = new Blob([JSON.stringify({ exportedAt: new Date().toISOString(), states: states }, null, 1)], { type: 'application/json' });
         var link = document.createElement('a');
@@ -931,7 +986,8 @@
         break;
       case 'reset':
         if (confirm('未読・保存・メモをすべて消去しますか？\nこの操作は取り消せません。')) {
-          states = {}; undoStack = []; fresh = {}; store('cu.states', states);
+          states = {}; undoStack = []; fresh = {}; pending = {}; store('cu.states', states); store('cu.pending', pending);
+          if (prefs.api) apiPost({ action: 'reset' }).catch(syncFailed);
           toast('すべての状態をリセットしました'); renderSheetIfSettings(); render();
         }
         break;
@@ -943,8 +999,6 @@
     if (t.getAttribute('data-act') === 'toggle-pr') {
       prefs.hidePR = t.checked; savePrefs(); render();
       if (sheetKind === 'filter') { $sheet.innerHTML = '<div class="grabber"></div>' + filterHTML(); }
-    } else if (t.id === 'src') {
-      prefs.source = t.value.trim(); savePrefs();
     } else if (t.id === 'import' && t.files && t.files[0]) {
       var reader = new FileReader();
       reader.onload = function () {
@@ -952,7 +1006,9 @@
           var data = JSON.parse(reader.result);
           var s = data.states || data;
           if (!s || typeof s !== 'object') throw new Error();
-          states = s; store('cu.states', states); toast('読み込みました'); renderSheetIfSettings(); render();
+          states = s; store('cu.states', states);
+          Object.keys(states).forEach(function (u) { states[u].t = Date.now(); markDirty(u); });
+          toast('読み込みました'); renderSheetIfSettings(); render();
         } catch (err) { toast('ファイルを読み込めませんでした'); }
       };
       reader.readAsText(t.files[0]);
@@ -968,18 +1024,51 @@
   });
 
 
+  // ---------- 初回接続画面 ----------
+  function renderOnboarding() {
+    $top.innerHTML = '<span></span><h1>はじめに</h1><span></span>';
+    $view.innerHTML = '<div class="scroll"><div class="onb">' +
+      '<div class="e">🔗</div><h2>スプレッドシートと接続</h2>' +
+      '<p>記事一覧のスプレッドシートで公開した Apps Script の<b>ウェブアプリURL</b>を貼り付けてください。</p>' +
+      '<div class="group"><div><input class="textin" id="api-onb" type="url" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="https://script.google.com/macros/s/…/exec" value="' + esc(prefs.api) + '"></div></div>' +
+      '<button class="btn primary block" data-act="connect">' + (sync.pulling ? '接続中…' : '接続する') + '</button>' +
+      (sync.error ? '<p class="note" style="color:#ff3b30">' + esc(sync.error) + '</p>' : '') +
+      '<p class="note">URLの発行方法：スプレッドシートの「拡張機能 → Apps Script」に付属の Code.gs を貼り付け →「デプロイ → 新しいデプロイ → ウェブアプリ（アクセス：全員）」。</p>' +
+      '</div></div>';
+  }
+
   // ---------- 起動 ----------
+  function consumeApiParam() {
+    var m = /[?&]api=([^&#]+)/.exec(location.search);
+    if (!m) return;
+    var url = decodeURIComponent(m[1]);
+    if (isApiUrl(url)) { prefs.api = url; savePrefs(); }
+    if (history.replaceState) history.replaceState(null, '', location.pathname);
+  }
+
   function start() {
+    consumeApiParam();
     loadRemoteCache()
       .then(function (list) {
         if (list && list.length) { usingRemote = true; return list; }
         return loadBundled();
       })
-      .then(function (list) { setArticles(list); render(); })
-      .catch(function (e) {
-        $view.innerHTML = '<div class="empty"><div class="e">⚠️</div><h3>記事を読み込めませんでした</h3><p>' + esc(e.message || e) +
-          '<br><br>index.html をファイルとして直接開くと読み込めません。Webサーバー（Netlify や GitHub Pages など）に置いて https で開いてください。</p></div>';
+      .then(function (list) {
+        setArticles(list);
+        if (articles.length) render();
+        else if (prefs.api) $view.querySelector('.loading p').textContent = 'スプレッドシートから記事を読み込んでいます…';
+        else renderOnboarding();
+        if (prefs.api) pull(true);
       });
+
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'visible') {
+        if (prefs.api && Date.now() - sync.last > 30000) pull(false);
+      } else {
+        beaconPush();
+      }
+    });
+    window.addEventListener('online', function () { sync.warned = false; if (prefs.api) { pull(false); } });
 
     if ('serviceWorker' in navigator && location.protocol === 'https:') {
       navigator.serviceWorker.register('sw.js').catch(function () {});

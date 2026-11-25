@@ -1,12 +1,11 @@
 // オフライン対応用 Service Worker
-const VERSION = 'catchup-v1';
+const VERSION = 'catchup-v2';
 const SHELL = [
   './',
   './index.html',
   './style.css',
   './app.js',
   './manifest.webmanifest',
-  './articles.json',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/apple-touch-icon.png'
