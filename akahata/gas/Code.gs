@@ -4,9 +4,11 @@
  * 「赤旗_記事リスト」スプレッドシートの「拡張機能 → Apps Script」に貼り付けて、
  * ウェブアプリとしてデプロイします（実行ユーザー：自分／アクセス：全員）。
  *
- * - 記事は「記事リスト」シートを読むだけで、書き換えません
- * - 未読・既読・保存・メモは、別のスプレッドシート「赤旗キャッチアップ_アプリ状態」に保存します
- *   （初回に自動で作られます。記事リストのファイルには何も足しません）
+ * - 未読・既読・保存・メモは、別のスプレッドシート「赤旗キャッチアップ_アプリ状態」に保存します（初回に自動で作成）
+ * - あわせて「記事リスト」シートにも書き写します（ほかの列はさわりません）
+ *     メモ → 「メモ」列
+ *     保存した記事 → 右はしに足す「保存」列に「🔖保存」
+ *   記事リストが作り直されて消えたときは、testRead の下の syncToSheet を ▶実行 すると書き戻せます
  */
 
 var CONFIG = {
@@ -18,7 +20,9 @@ var CONFIG = {
   DEFAULT_DAYS: 30,
   MAX_DAYS: 400,
   SEARCH_LIMIT: 100,
-  SAVED_LIMIT: 300
+  SAVED_LIMIT: 300,
+  SAVED_HEADER: '保存',
+  SAVED_MARK: '🔖保存'
 };
 
 // 記事リストの列（1行目の見出しで探します。列の順番が変わっても大丈夫）
@@ -35,7 +39,8 @@ var COLS = {
   gist: ['記事内容（要旨）', '記事内容(要旨)', '要旨', '記事内容'],
   memo: ['メモ'],
   chars: ['文字数'],
-  link: ['リンク', 'URL', 'url']
+  link: ['リンク', 'URL', 'url'],
+  saved: ['保存']
 };
 
 var STATUS_JA = { unread: '未読', read: '既読', saved: '保存' };
@@ -308,6 +313,10 @@ function saveStates_(changes) {
     var rows = last >= 2 ? sh.getRange(2, 1, last - 1, 6).getValues() : [];
     var index = {};
     rows.forEach(function (r, i) { index[String(r[0]).trim()] = i; });
+    // 記事リストへの書き写しは「保存」か「メモ」が関係する記事だけ（まとめて既読にしたときに重くならないように）
+    function marked(r) { return !!r && (String(r[2]) === '保存' || !!String(r[3] || '')); }
+    var before = {};
+    changes.forEach(function (c) { var u = String(c.url || '').trim(); if (u && !(u in before)) before[u] = index[u] != null && marked(rows[index[u]]); });
     changes.forEach(function (c) {
       var url = String(c.url || '').trim();
       if (!url) return;
@@ -322,15 +331,77 @@ function saveStates_(changes) {
       sh.getRange(2, 2, rows.length, 1).setNumberFormat('@'); // No を文字として保存
       sh.getRange(2, 1, rows.length, 6).setValues(rows);
     }
+    // 記事リストにも書き写す（今回変わった記事だけ）
+    var touched = {};
+    changes.forEach(function (c) {
+      var u = String(c.url || '').trim();
+      if (u && index[u] != null && (before[u] || marked(rows[index[u]]))) touched[u] = rows[index[u]];
+    });
+    try { mirrorToList_(Object.keys(touched).map(function (u) { return touched[u]; })); }
+    catch (err) { console.error('記事リストへの書き写しに失敗：' + err); } // 状態の保存は済んでいるので続ける
   } finally {
     lock.releaseLock();
   }
 }
 
-function resetStates_() {
+// 状態の行 [URL, No, ステータス, メモ, ...] を記事リストの「メモ」「保存」列へ書き写す
+function mirrorToList_(stateRows) {
+  if (!stateRows.length) return 0;
+  var sh = listSheet_();
+  var map = headerMap_(sh);
+  var last = sh.getLastRow();
+  var savedCol = ensureSavedCol_(sh, map);
+  var n = 0;
+  stateRows.forEach(function (r) {
+    var url = String(r[0] || '').trim(), no = String(r[1] || '').trim();
+    var row = findRowByNo_(sh, map.no, no, last);
+    if (!row) return;
+    // 念のため、同じ記事か（リンクが同じか）を確かめてから書く
+    var got = readRows_(sh, map, row, row)[0];
+    if (!got || got.url !== url) return;
+    var memo = String(r[3] || '');
+    var mark = String(r[2]) === '保存' ? CONFIG.SAVED_MARK : '';
+    if (map.memo >= 0 && String(got.memo) !== memo.trim()) sh.getRange(row, map.memo + 1).setValue(memo);
+    if (savedCol > 0) sh.getRange(row, savedCol).setValue(mark);
+    n++;
+  });
+  return n;
+}
+
+// 「保存」列がなければ右はしに作る（1始まりの列番号を返す）
+function ensureSavedCol_(sh, map) {
+  if (map.saved >= 0) return map.saved + 1;
+  var col = sh.getLastColumn() + 1;
+  if (sh.getMaxColumns() < col) sh.insertColumnsAfter(sh.getMaxColumns(), 1);
+  sh.getRange(1, col).setValue(CONFIG.SAVED_HEADER);
+  map.saved = col - 1;
+  return col;
+}
+
+// 記事リストが作り直されたときなどに、アプリの状態（メモ・保存）を全部書き戻す
+function syncToSheet() {
   var sh = stateSheet_();
   var last = sh.getLastRow();
-  if (last >= 2) sh.getRange(2, 1, last - 1, 6).clearContent();
+  if (last < 2) { Logger.log('書き戻す記録はありません'); return; }
+  var rows = sh.getRange(2, 1, last - 1, 6).getValues().filter(function (r) { return String(r[2]) === '保存' || String(r[3] || ''); });
+  Logger.log('記事リストに書き戻しました：' + mirrorToList_(rows) + '件');
+}
+
+function resetStates_() {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var sh = stateSheet_();
+    var last = sh.getLastRow();
+    if (last < 2) return;
+    var rows = sh.getRange(2, 1, last - 1, 6).getValues();
+    // 記事リストに書いたメモ・保存の印も消す
+    mirrorToList_(rows.filter(function (r) { return String(r[2]) === '保存' || String(r[3] || ''); })
+      .map(function (r) { return [r[0], r[1], '未読', '']; }));
+    sh.getRange(2, 1, last - 1, 6).clearContent();
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // ---------- 動作確認用（Apps Script の画面で ▶実行 できます） ----------
