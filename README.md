@@ -60,4 +60,7 @@ manifest.webmanifest / icons/     ホーム画面アプリの設定とアイコ�
 articles.json                     （任意）連携前のお試し用の記事データ
 gas/Code.gs                       スプレッドシートに貼るスクリプト
 ```
+
+## 赤旗版
+`akahata/` フォルダに、赤旗の記事リスト用の別アプリ「赤旗キャッチアップ」があります（`https://ユーザー名.github.io/リポジトリ名/akahata/`）。設定のしかたは [akahata/README.md](akahata/README.md) を見てください。
 パソコンで確認するときは、このフォルダで `python3 -m http.server 8000` を実行して http://localhost:8000 を開いてください。
