@@ -480,6 +480,7 @@
     renderTop();
     renderView();
     renderTabs();
+    renderPlayer();
   }
 
   function renderTabs() {
@@ -536,7 +537,7 @@
     if (prefs.paper !== 'all') chips += '<button class="chip" data-act="clear-paper">📰 ' + esc(prefs.paper) + 'のみ</button>';
     return '<section class="cu-head">' +
       '<div class="progress-row"><span>未読 <b>' + unread + '</b><span class="sub">件 / 全' + total + '件</span></span>' +
-      '<span class="pct">' + pct + '% 消化</span></div>' +
+      '<span class="pct">' + (unread ? '<button class="listen-btn" data-act="listen">🎧 聞く</button>' : '') + pct + '% 消化</span></div>' +
       '<div class="bar"><i style="width:' + pct + '%;background:' + color + '"></i></div>' +
       '<div class="pills">' + CHANNELS.filter(function (c) {
         return c.id === 'all' || c.id === ui.ch || counts[c.id] > 0;
@@ -851,6 +852,7 @@
       '<div class="seg full">' + segs + '</div>' +
       '<div class="memo-box"><h3>📝 メモ</h3><textarea class="textin" id="detail-memo" placeholder="感想やメモを書く">' + esc(memoOf(a)) + '</textarea></div>' +
       '<div class="row2"><button class="btn primary" data-act="open">🔗 電子版で開く</button>' +
+      '<button class="btn" data-act="listen-from">🎧 ここから聞く</button>' +
       (navigator.share ? '<button class="btn" data-act="share">共有</button>' : '') + '</div>' +
       '</div>');
   }
@@ -864,17 +866,175 @@
     return '<button class="btn block" data-act="load-body">📄 本文を読む</button>' +
       (b && b.error ? '<p class="note" style="color:#ff3b30">' + esc(b.error) + '</p>' : '');
   }
+  // 本文を取ってくる（取れなかったら '' を返す。結果は bodies に残す）
+  function fetchBody(a) {
+    var b = bodies[a.url];
+    if (b && b.text) return Promise.resolve(b.text);
+    if (b && b.none) return Promise.resolve('');
+    if (b && b.promise) return b.promise;
+    if (!a.no || !prefs.api) return Promise.resolve('');
+    var p = apiGet('body', { no: a.no, title: a.title })
+      .then(function (d) { bodies[a.url] = d.body ? { text: String(d.body) } : { none: true }; return d.body ? String(d.body) : ''; })
+      .catch(function (e) { bodies[a.url] = { error: netMessage(e) }; return ''; });
+    bodies[a.url] = { loading: true, promise: p };
+    return p;
+  }
   function loadBody(a) {
     if (!a || !a.no || !prefs.api) return;
     var b = bodies[a.url];
     if (b && (b.loading || b.text)) return;
-    bodies[a.url] = { loading: true };
+    var p = fetchBody(a);
     refreshBody(a);
-    apiGet('body', { no: a.no, title: a.title })
-      .then(function (d) { bodies[a.url] = d.body ? { text: String(d.body) } : { none: true }; })
-      .catch(function (e) { bodies[a.url] = { error: netMessage(e) }; })
-      .then(function () { refreshBody(a); });
+    p.then(function () { refreshBody(a); });
   }
+  // ---------- 🎧 音声で聞く ----------
+  // 本文を読み上げ、聞き終わったら既読にして、次の未読へ自動で進みます
+  var tts = window.speechSynthesis || null;
+  var player = { on: false, paused: false, loading: false, a: null, chunks: [], i: 0, token: 0, lock: null };
+  var RATES = [1, 1.25, 1.5, 2];
+  var $player = document.getElementById('player');
+
+  function jaVoice() {
+    if (!tts || !tts.getVoices) return null;
+    var vs = tts.getVoices().filter(function (v) { return /^ja/i.test(v.lang); });
+    return vs.filter(function (v) { return /Kyoko|O-ren|Otoya|Hattori|Google/i.test(v.name); })[0] || vs[0] || null;
+  }
+  // 読み上げ用に、文ごと（長すぎるときは読点で）に区切る
+  function speechChunks(a, body) {
+    var text = a.title + '。\n' + (a.sub ? a.sub + '。\n' : '') + (body || a.gist || '');
+    var out = [];
+    text.split(/\n+/).forEach(function (para) {
+      var buf = '';
+      para.replace(/([。！？!?])/g, '$1\u0000').split('\u0000').forEach(function (s) {
+        s = s.trim();
+        if (!s) return;
+        while (s.length > 180) {
+          var cut = s.lastIndexOf('、', 180);
+          if (cut < 40) cut = 180; else cut++;
+          if (buf) { out.push(buf); buf = ''; }
+          out.push(s.slice(0, cut)); s = s.slice(cut);
+        }
+        if ((buf + s).length > 180) { out.push(buf); buf = s; } else buf += s;
+      });
+      if (buf) out.push(buf);
+    });
+    return out.filter(function (s) { return /\S/.test(s); });
+  }
+  function speakNext(token) {
+    if (token !== player.token || !player.on || player.paused) return;
+    if (player.i >= player.chunks.length) { finishArticle(); return; }
+    var u = new SpeechSynthesisUtterance(player.chunks[player.i]);
+    u.lang = 'ja-JP';
+    var v = jaVoice(); if (v) u.voice = v;
+    u.rate = prefs.rate || 1;
+    u.onend = function () { if (token !== player.token) return; player.i++; renderPlayer(); speakNext(token); };
+    u.onerror = function (ev) {
+      if (token !== player.token) return;
+      if (ev && (ev.error === 'interrupted' || ev.error === 'canceled')) return;
+      player.i++; speakNext(token);
+    };
+    tts.speak(u);
+  }
+  function finishArticle() {
+    var a = player.a;
+    if (a && statusOf(a) !== 'read') { setStatus([a], 'read'); renderView(); renderTabs(); }
+    playNext(true);
+  }
+  function nextTarget() {
+    var cur = player.a;
+    return unreadQueue().filter(function (x) { return x !== cur; })[0] || null;
+  }
+  function playArticle(a, keep) {
+    player.token++;
+    var token = player.token;
+    if (!keep) tts.cancel();
+    player.a = a; player.chunks = []; player.i = 0; player.loading = true; player.paused = false;
+    renderPlayer();
+    fetchBody(a).then(function (body) {
+      if (token !== player.token) return;
+      player.loading = false;
+      player.chunks = speechChunks(a, body);
+      renderPlayer();
+      speakNext(token);
+      var n = nextTarget(); if (n) fetchBody(n); // 次の本文を先に読み込んでおく
+    });
+  }
+  function playNext(keep) {
+    var a = nextTarget();
+    if (!a) { stopPlayer(); toast('未読をすべて聞き終わりました 🎉'); return; }
+    playArticle(a, keep);
+  }
+  function startPlayer(from) {
+    if (!tts || !window.SpeechSynthesisUtterance) { toast('この端末は読み上げに対応していません'); return; }
+    if (!prefs.api) { toast('先にスプレッドシートと接続してください'); return; }
+    // iPhone はボタンを押した瞬間に1回しゃべらせないと、あとから読み上げられない
+    tts.cancel();
+    var hello = new SpeechSynthesisUtterance('読み上げます');
+    hello.lang = 'ja-JP'; var v = jaVoice(); if (v) hello.voice = v; hello.rate = prefs.rate || 1;
+    tts.speak(hello);
+    player.on = true;
+    requestWakeLock();
+    if (from) playArticle(from, true);
+    else { player.a = null; playNext(true); }
+  }
+  function stopPlayer() {
+    player.on = false; player.paused = false; player.token++; player.a = null;
+    if (tts) tts.cancel();
+    releaseWakeLock();
+    renderPlayer();
+  }
+  function togglePause() {
+    if (!player.on) return;
+    if (!player.paused) { player.paused = true; player.token++; tts.cancel(); releaseWakeLock(); renderPlayer(); return; }
+    player.paused = false; requestWakeLock();
+    if (!player.chunks.length) { playArticle(player.a); return; }
+    player.token++;
+    renderPlayer();
+    speakNext(player.token);
+  }
+  function skipWith(status) {
+    if (!player.on || !player.a) return;
+    var a = player.a;
+    setStatus([a], status); renderView(); renderTabs();
+    toast(status === 'saved' ? '🔖 保存して次へ' : '⏭ 既読にして次へ');
+    player.paused = false;
+    playNext();
+  }
+  function cycleRate() {
+    var i = RATES.indexOf(prefs.rate || 1);
+    prefs.rate = RATES[(i + 1) % RATES.length]; savePrefs();
+    if (player.on && !player.paused && player.chunks.length) { player.token++; tts.cancel(); speakNext(player.token); }
+    renderPlayer();
+  }
+  function requestWakeLock() {
+    try {
+      if (navigator.wakeLock && !player.lock) navigator.wakeLock.request('screen').then(function (l) { player.lock = l; l.addEventListener('release', function () { player.lock = null; }); }).catch(function () {});
+    } catch (err) { /* noop */ }
+  }
+  function releaseWakeLock() {
+    try { if (player.lock) player.lock.release(); } catch (err) { /* noop */ }
+    player.lock = null;
+  }
+  function renderPlayer() {
+    if (!$player) return;
+    if (!player.on || !player.a) { $player.hidden = true; $player.innerHTML = ''; return; }
+    var a = player.a, n = player.chunks.length;
+    var pct = n ? Math.round(player.i / n * 100) : 0;
+    var left = unreadQueue().length;
+    var state = player.loading ? '本文を読み込み中…' : player.paused ? '一時停止中' : '🔊 ' + Math.min(player.i + 1, n) + ' / ' + n;
+    $player.hidden = false;
+    $player.innerHTML = '<div class="pl-bar"><i style="width:' + pct + '%"></i></div><div class="pl-row">' +
+      '<button class="pl-info" data-act="pl-detail"><span class="pl-t">' + esc(a.title) + '</span><span class="pl-s">' + state + '・未読 残り' + left + '件</span></button>' +
+      '<button class="pl-btn pl-rate" data-act="pl-rate" aria-label="速さ">' + (prefs.rate || 1) + 'x</button>' +
+      '<button class="pl-btn" data-act="pl-toggle" aria-label="' + (player.paused ? '再生' : '一時停止') + '">' + (player.paused ? '▶︎' : '⏸') + '</button>' +
+      '<button class="pl-btn" data-act="pl-save" aria-label="保存して次へ">🔖</button>' +
+      '<button class="pl-btn" data-act="pl-skip" aria-label="既読にして次へ">⏭</button>' +
+      '<button class="pl-btn" data-act="pl-stop" aria-label="やめる">✕</button></div>';
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible' && player.on && !player.paused) requestWakeLock();
+  });
+
   function refreshBody(a) {
     var box = document.getElementById('body-box');
     if (box && sheetArticle === a) box.innerHTML = bodyBoxHTML(a);
@@ -1020,6 +1180,14 @@
       case 'detail-post': openDetail(articleFrom(el)); break;
       case 'load-body': loadBody(sheetArticle); break;
       case 'remote-search': remoteSearch(); break;
+      case 'listen': startPlayer(); break;
+      case 'listen-from': var lf = sheetArticle; closeSheet(); startPlayer(lf); break;
+      case 'pl-toggle': togglePause(); break;
+      case 'pl-skip': skipWith('read'); break;
+      case 'pl-save': skipWith('saved'); break;
+      case 'pl-stop': stopPlayer(); break;
+      case 'pl-rate': cycleRate(); break;
+      case 'pl-detail': if (player.a) openDetail(player.a); break;
       case 'clear-filters': clearFilters(); closeSheet(); render(); break;
       case 'a2hs-x': prefs.a2hsDismissed = true; savePrefs(); renderView(); break;
       case 'goto-saved': ui.tab = 'saved'; render(); break;
