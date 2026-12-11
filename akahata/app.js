@@ -357,7 +357,8 @@
 
   // ---------- 状態 ----------
   function statusOf(a) { var s = states[a.url]; return (s && s.s) || 'unread'; }
-  function memoOf(a) { var s = states[a.url]; return (s && s.m) || ''; }
+  // アプリで書いたメモ（なければ記事リストの「メモ」列）
+  function memoOf(a) { var s = states[a.url]; return (s && s.m) || a.memo || ''; }
 
   function setStatus(list, s) {
     var batch = [];
@@ -380,6 +381,7 @@
   function setMemo(a, text) {
     var cur = states[a.url] || { s: 'unread' };
     states[a.url] = Object.assign({}, cur, { m: text, t: Date.now() }, a.no ? { n: a.no } : {});
+    a.memo = text; // 記事リストの「メモ」列にも同じものが入る
     saveStates();
     markDirty(a.url);
   }
@@ -456,7 +458,6 @@
     return '<div class="meta"><span class="theme"># ' + esc(a.theme || c.title) + '</span>' +
       (fresh[a.url] ? '<span class="lbl new">NEW</span>' : '') +
       (pl ? '<span class="lbl">' + esc(pl) + '</span>' : '') +
-      (a.memo ? '<span class="lbl">' + esc(a.memo) + '</span>' : '') +
       (withDate === false ? '' : '<span class="date">' + esc(dShort(a.date)) + '</span>') + '</div>';
   }
   function gistHTML(a) {
@@ -704,7 +705,7 @@
     return '<div class="post" data-url="' + esc(a.url) + '" style="' + cvars(c.color) + '">' +
       '<div class="avatar">' + c.emoji + '</div><div class="pbody">' +
       '<div class="pmeta"><b>' + esc(a.theme || c.title) + '</b>' +
-      (fresh[a.url] ? '<span class="lbl new">NEW</span>' : '') + (a.memo ? '<span class="lbl">' + esc(a.memo) + '</span>' : '') +
+      (fresh[a.url] ? '<span class="lbl new">NEW</span>' : '') +
       (pageLabel(a) ? '<span class="lbl">' + esc(pageLabel(a)) + '</span>' : '') +
       '<span class="date">' + esc(dShort(a.date)) + '</span></div>' +
       '<div class="ptitle">' + esc(a.title) + '</div>' + subHTML(a) +
@@ -807,10 +808,12 @@
     var label = { unread: '○ 未読', read: '✓ 既読', saved: '🔖 保存' };
     return '<div class="count">' + items.length + '件</div>' + shown.map(function (a) {
       var m = memoOf(a);
-      return '<button class="row" data-act="detail" data-url="' + esc(a.url) + '" style="' + cvars(CH[a.ch].color) + '">' +
+      var saved = statusOf(a) === 'saved';
+      return '<div class="row" role="button" tabindex="0" data-act="detail" data-url="' + esc(a.url) + '" style="' + cvars(CH[a.ch].color) + '">' +
+        '<button class="row-save' + (saved ? ' on' : '') + '" data-act="row-save" aria-label="' + (saved ? '保存をやめる' : '保存する') + '">' + (saved ? '🔖' : '＋🔖') + '</button>' +
         metaHTML(a) + '<div class="rt">' + esc(a.title) + '</div>' + subHTML(a, 'rsub') + '<div class="rg">' + esc(a.gist) + '</div>' +
         (m ? '<div class="memo">📝 ' + esc(m) + '</div>' : '') +
-        (showStatus ? '<div class="rs">' + label[statusOf(a)] + '</div>' : '') + '</button>';
+        (showStatus ? '<div class="rs">' + label[statusOf(a)] + '</div>' : '') + '</div>';
     }).join('') +
       (items.length > shown.length ? '<button class="more-btn" data-act="' + moreAct + '">さらに表示（残り ' + (items.length - shown.length) + '件）</button>' : '');
   }
@@ -1080,7 +1083,7 @@
         : '<div><input class="textin" id="api-in" type="url" inputmode="url" autocapitalize="off" autocorrect="off" placeholder="https://script.google.com/macros/s/…/exec"></div>' +
           '<button class="link" data-act="connect">接続する</button>') +
       '</div><p class="note">' + (prefs.api
-        ? '起動時と、アプリに戻ったときに自動で同期します。未読・既読・保存・メモは別ファイル「赤旗キャッチアップ_アプリ状態」に保存され、iPhone・iPad・PCで共有されます。記事リストのシートは読むだけで、書き換えません。'
+        ? '起動時と、アプリに戻ったときに自動で同期します。未読・既読・保存・メモは別ファイル「赤旗キャッチアップ_アプリ状態」に保存され、iPhone・iPad・PCで共有されます。メモと保存の印は、記事リストの「メモ」「保存」列にも書き写します。'
         : '赤旗_記事リストの「拡張機能 → Apps Script」で公開したウェブアプリのURLを貼り付けると、記事の自動取得と、未読・保存・メモの全端末同期が有効になります。') + '</p>' +
       '<div class="gtitle">読み込む期間</div><div class="group">' + DAYS_OPTIONS.map(function (d) {
         return '<button class="opt' + ((prefs.days || 30) === d ? ' on' : '') + '" data-act="set-days" data-days="' + d + '">直近' + d + '日分</button>';
@@ -1180,6 +1183,15 @@
       case 'detail-post': openDetail(articleFrom(el)); break;
       case 'load-body': loadBody(sheetArticle); break;
       case 'remote-search': remoteSearch(); break;
+      case 'row-save':
+        e.stopPropagation();
+        a = articleFrom(el);
+        if (!a) break;
+        if (statusOf(a) === 'saved') { setStatus([a], 'read'); toast('保存をやめました（既読にしました）'); }
+        else { setStatus([a], 'saved'); toast('🔖 保存しました'); }
+        if (ui.tab === 'saved') renderSavedList(); else renderArchiveList();
+        renderTabs();
+        break;
       case 'listen': startPlayer(); break;
       case 'listen-from': var lf = sheetArticle; closeSheet(); startPlayer(lf); break;
       case 'pl-toggle': togglePause(); break;

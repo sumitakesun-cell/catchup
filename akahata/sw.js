@@ -1,6 +1,6 @@
 // オフライン対応用 Service Worker（赤旗キャッチアップ）
 // 同じサイトの catchup（WIRED版）とキャッシュが混ざらないよう、名前は akahata- で始めます
-const VERSION = 'akahata-v2';
+const VERSION = 'akahata-v3';
 const DATA = 'akahata-data';
 const SHELL = [
   './',
