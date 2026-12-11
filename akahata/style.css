@@ -272,3 +272,17 @@ textarea.textin { min-height: 130px; resize: vertical; line-height: 1.5; }
 .detail #body-box p { color: var(--text, inherit); margin: 0 0 .8em; line-height: 1.75; }
 .detail #body-box p.note { color: var(--sub); }
 .detail #body-box .btn { margin-top: 12px; }
+
+/* ---- 🎧 音声で聞く ---- */
+.listen-btn { margin-right: 8px; padding: 3px 10px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 12px; font-weight: 800; }
+#player { flex: none; background: var(--bar); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px); border-top: 0.5px solid var(--line); }
+#player[hidden] { display: none; }
+.pl-bar { height: 3px; background: var(--fill); }
+.pl-bar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+.pl-row { display: flex; align-items: center; gap: 4px; padding: 6px 8px 6px 12px; }
+.pl-info { flex: 1; min-width: 0; text-align: left; display: flex; flex-direction: column; }
+.pl-t { font-size: 13px; font-weight: 800; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-s { font-size: 11px; color: var(--sub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-btn { flex: none; width: 38px; height: 38px; border-radius: 50%; background: var(--fill); font-size: 16px; display: flex; align-items: center; justify-content: center; }
+.pl-btn:active { transform: scale(.92); }
+.pl-rate { font-size: 12px; font-weight: 800; color: var(--accent); }
