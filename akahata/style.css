@@ -45,7 +45,7 @@ input, textarea, select { font: inherit; color: inherit; }
 /* ===== トップバー ===== */
 #topbar {
   flex: none; padding: calc(var(--safe-t) + 6px) 12px 8px;
-  display: grid; grid-template-columns: 44px 1fr 44px; align-items: center;
+  display: grid; grid-template-columns: 84px 1fr 84px; align-items: center;
   background: var(--bar); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
   border-bottom: 0.5px solid var(--line); z-index: 5;
 }
@@ -293,3 +293,12 @@ textarea.textin { min-height: 130px; resize: vertical; line-height: 1.5; }
 .row-save { position: absolute; top: 8px; right: 10px; min-width: 48px; height: 30px; padding: 0 8px; border-radius: 999px; background: var(--fill); font-size: 12.5px; font-weight: 800; color: var(--sub); }
 .row-save.on { background: var(--accent-soft); color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
 .row-save:active { transform: scale(.92); }
+
+/* ---- ボタン配置（左上：元に戻す・進む／右上：フィルタ・設定） ---- */
+.tb-side { display: flex; align-items: center; gap: 2px; }
+.tb-side.r { justify-content: flex-end; }
+.icon-btn:disabled { opacity: .3; }
+.actions.two { gap: 64px; }
+.card-more { align-self: stretch; margin: 6px 0 10px; padding: 10px 12px; border-radius: 12px; background: var(--c10); color: var(--c); font-size: 14px; font-weight: 800; }
+.card-more:active { transform: scale(.98); }
+.actions.two .act { font-size: 13px; font-weight: 700; }

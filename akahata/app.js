@@ -53,6 +53,8 @@
   var ICON = {
     gear: SVG + '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
     filter: SVG + '<path d="M3 5h18M6 12h12M10 19h4"/></svg>',
+    back: SVG + '<path d="M15 18l-6-6 6-6"/></svg>',
+    fwd: SVG + '<path d="M9 18l6-6-6-6"/></svg>',
     filterOn: SVG.replace('fill="none"', 'fill="none"') + '<path d="M3 5h18M6 12h12M10 19h4"/><circle cx="20" cy="18" r="3" fill="currentColor" stroke="none"/></svg>'
   };
   var PAGE = 60;
@@ -69,6 +71,7 @@
   var states = load('ak.states', {}); // url -> { s: 'read'|'saved'|'unread', m: memo, t: time }
   var fresh = {}; // 新着URL
   var undoStack = [];
+  var redoStack = []; // 「進む」用（元に戻した操作をやり直す）
   var articles = [];
   var byUrl = {};
   var extras = {}; // 検索で見つけた古い記事（キャッチアップには出さない） url -> article
@@ -374,6 +377,7 @@
     if (!batch.length) return 0;
     undoStack.push(batch);
     if (undoStack.length > 50) undoStack.shift();
+    redoStack = []; // 新しい操作をしたら「進む」は消える（ブラウザと同じ）
     saveStates();
     batch.forEach(function (b) { markDirty(b.url); });
     return batch.length;
@@ -385,17 +389,38 @@
     saveStates();
     markDirty(a.url);
   }
+  // 状態を batch の prev に入れかえ、入れかえる前の状態を返す（元に戻す・進む で共通）
+  function swapBatch(batch) {
+    return batch.map(function (e) {
+      var cur = states[e.url] ? Object.assign({}, states[e.url]) : null;
+      var memo = (cur && cur.m) || (e.prev && e.prev.m) || '';
+      var next = { s: (e.prev && e.prev.s) || 'unread', m: memo, t: Date.now() };
+      var n = (cur && cur.n) || (e.prev && e.prev.n);
+      if (n) next.n = n;
+      states[e.url] = next;
+      delete fresh[e.url];
+      markDirty(e.url);
+      return { url: e.url, prev: cur };
+    });
+  }
   function undo() {
     var batch = undoStack.pop();
-    if (!batch) return;
-    batch.forEach(function (e) {
-      var memo = memoOf({ url: e.url });
-      var prevStatus = e.prev ? e.prev.s : 'unread';
-      states[e.url] = { s: prevStatus || 'unread', m: memo || (e.prev && e.prev.m) || '', t: Date.now() };
-      markDirty(e.url);
-    });
+    if (!batch) { toast('元に戻す操作はありません'); return; }
+    redoStack.push(swapBatch(batch));
     saveStates();
-    toast(batch.length === 1 ? '元に戻しました' : batch.length + '件を元に戻しました');
+    toast(batch.length === 1 ? '↩︎ 元に戻しました' : batch.length + '件を元に戻しました');
+  }
+  function redo() {
+    var batch = redoStack.pop();
+    if (!batch) { toast('進める操作はありません'); return; }
+    undoStack.push(swapBatch(batch));
+    saveStates();
+    toast(batch.length === 1 ? '↪︎ やり直しました' : batch.length + '件をやり直しました');
+  }
+  function syncNav() {
+    var u = $top.querySelector('[data-act="undo"]'), r = $top.querySelector('[data-act="redo"]');
+    if (u) u.disabled = !undoStack.length;
+    if (r) r.disabled = !redoStack.length;
   }
 
   // ---------- フィルタ ----------
@@ -491,21 +516,28 @@
     document.getElementById('b-catchup').textContent = u ? (u > 999 ? '999+' : u) : '';
     var s = byRecent('saved').length;
     document.getElementById('b-saved').textContent = s || '';
+    syncNav();
   }
 
   function renderTop() {
     if (ui.tab === 'catchup') {
       var filtered = hasFilters() || prefs.paper !== 'all';
       $top.innerHTML =
-        '<button class="icon-btn" data-act="settings" aria-label="設定">' + ICON.gear + '</button>' +
+        '<div class="tb-side">' +
+        '<button class="icon-btn" data-act="undo" aria-label="元に戻す"' + (undoStack.length ? '' : ' disabled') + '>' + ICON.back + '</button>' +
+        '<button class="icon-btn" data-act="redo" aria-label="進む"' + (redoStack.length ? '' : ' disabled') + '>' + ICON.fwd + '</button>' +
+        '</div>' +
         '<div class="seg">' +
         '<button data-act="mode" data-mode="cards" class="' + (prefs.mode === 'cards' ? 'on' : '') + '">カード</button>' +
         '<button data-act="mode" data-mode="timeline" class="' + (prefs.mode === 'timeline' ? 'on' : '') + '">タイムライン</button>' +
         '</div>' +
-        '<button class="icon-btn' + (filtered ? ' on' : '') + '" data-act="filter" aria-label="フィルタ">' + (filtered ? ICON.filterOn : ICON.filter) + '</button>';
+        '<div class="tb-side r">' +
+        '<button class="icon-btn' + (filtered ? ' on' : '') + '" data-act="filter" aria-label="フィルタ">' + (filtered ? ICON.filterOn : ICON.filter) + '</button>' +
+        '<button class="icon-btn" data-act="settings" aria-label="設定">' + ICON.gear + '</button>' +
+        '</div>';
     } else {
       $top.innerHTML = '<span></span><h1>' + (ui.tab === 'saved' ? '保存済み' : 'アーカイブ') +
-        '</h1><button class="icon-btn" data-act="settings" aria-label="設定">' + ICON.gear + '</button>';
+        '</h1><div class="tb-side r"><button class="icon-btn" data-act="settings" aria-label="設定">' + ICON.gear + '</button></div>';
     }
   }
 
@@ -593,11 +625,9 @@
     var cards = '';
     for (var i = top3.length - 1; i >= 0; i--) cards += cardHTML(top3[i], i);
     return '<div class="cards-wrap"><div class="stack">' + cards + '</div>' +
-      '<div class="actions">' +
-      '<button class="act" data-act="undo"' + (undoStack.length ? '' : ' disabled') + ' style="' + cvars('#8e8e93') + '"><span class="c">↩︎</span>元に戻す</button>' +
-      '<button class="act big" data-act="card-read" style="' + cvars('#8e8e93') + '"><span class="c">✕</span>既読スキップ</button>' +
-      '<button class="act" data-act="card-detail" style="' + cvars('#0a84ff') + '"><span class="c">📄</span>くわしく</button>' +
-      '<button class="act big" data-act="card-save" style="' + cvars('#30b158') + '"><span class="c">🔖</span>あとで読む</button>' +
+      '<div class="actions two">' +
+      '<button class="act big" data-act="card-read" style="' + cvars('#8e8e93') + '"><span class="c">✓</span>既読</button>' +
+      '<button class="act big" data-act="card-save" style="' + cvars('#30b158') + '"><span class="c">🔖</span>保存</button>' +
       '</div></div>';
   }
 
@@ -605,12 +635,13 @@
     var exp = ui.expanded === a.url;
     return '<article class="card' + (i === 0 ? ' top' : '') + (i === 0 && ui.enterAnim ? ' enter' : '') + (exp ? ' expanded' : '') +
       '" style="' + cvars(CH[a.ch].color) + ';--i:' + i + '" data-url="' + esc(a.url) + '">' +
-      (i === 0 ? '<div class="stamp save">🔖 あとで読む</div><div class="stamp skip">既読 ✓</div>' : '') +
+      (i === 0 ? '<div class="stamp save">🔖 保存</div><div class="stamp skip">既読 ✓</div>' : '') +
       metaHTML(a) +
       '<h2 class="title">' + esc(a.title) + '</h2>' + subHTML(a) +
       gistHTML(a) +
       (a.summary ? '<p class="summary">' + esc(a.summary) + '</p><div class="more">' + (exp ? '▴ タップで閉じる' : '▾ タップで要約をすべて表示') + '</div>' : '') +
       '<div class="spacer"></div>' +
+      (i === 0 ? '<button class="card-more" data-act="card-detail">📄 くわしく・本文を読む</button>' : '') +
       tagsHTML(a.tags, 5) +
       '</article>';
   }
@@ -696,8 +727,7 @@
       html += postHTML(a);
     });
     if (q.length > shown.length) html += '<button class="more-btn" data-act="more-tl">さらに表示（残り ' + (q.length - shown.length) + '件）</button>';
-    return '<div class="scroll">' + html + '</div>' +
-      (undoStack.length ? '<button class="float-undo" data-act="undo">↩︎ 元に戻す</button>' : '');
+    return '<div class="scroll">' + html + '</div>';
   }
 
   function postHTML(a) {
@@ -1204,6 +1234,7 @@
       case 'a2hs-x': prefs.a2hsDismissed = true; savePrefs(); renderView(); break;
       case 'goto-saved': ui.tab = 'saved'; render(); break;
       case 'undo': undo(); ui.enterAnim = true; render(); break;
+      case 'redo': redo(); ui.enterAnim = true; render(); break;
       case 'card-read': commit('read'); break;
       case 'card-save': commit('saved'); break;
       case 'card-open': var tc = topCard(); if (tc) openLink(byUrl[tc.getAttribute('data-url')]); break;
@@ -1284,7 +1315,7 @@
         break;
       case 'reset':
         if (confirm('未読・保存・メモをすべて消去しますか？\nこの操作は取り消せません。')) {
-          states = {}; undoStack = []; fresh = {}; pending = {}; store('ak.states', states); store('ak.pending', pending);
+          states = {}; undoStack = []; redoStack = []; fresh = {}; pending = {}; store('ak.states', states); store('ak.pending', pending);
           if (prefs.api) apiPost({ action: 'reset' }).catch(syncFailed);
           toast('すべての状態をリセットしました'); renderSheetIfSettings(); render();
         }
