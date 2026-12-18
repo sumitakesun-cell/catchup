@@ -64,3 +64,6 @@ gas/Code.gs                       スプレッドシートに貼るスクリプ�
 ## 赤旗版
 `akahata/` フォルダに、赤旗の記事リスト用の別アプリ「赤旗キャッチアップ」があります（`https://ユーザー名.github.io/リポジトリ名/akahata/`）。設定のしかたは [akahata/README.md](akahata/README.md) を見てください。
 パソコンで確認するときは、このフォルダで `python3 -m http.server 8000` を実行して http://localhost:8000 を開いてください。
+
+## 録音文字起こし
+`mojiokoshi/` フォルダに、録音しながらその場で文字起こしするアプリ「録音文字起こし」があります（`https://ユーザー名.github.io/リポジトリ名/mojiokoshi/`）。設定は不要で、開いて赤いボタンを押すだけです。録音と文字はその端末の中だけに保存されます（文字起こしの処理そのものは、ブラウザが Apple や Google のサーバーで行うことがあります）。iPhone・MacはSafari、パソコン・AndroidはChromeで使えます。
