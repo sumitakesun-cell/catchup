@@ -61,7 +61,7 @@ function doGet(e) {
     if (action === 'all') {
       var states = readStates_();
       var days = clampDays_(p.days);
-      return json_({ ok: true, days: days, articles: recentArticles_(days, states), states: states, audio: audioNos_() });
+      return json_({ ok: true, days: days, articles: recentArticles_(days, states), states: states, audio: audioNosSafe_() });
     }
     if (action === 'search') return json_({ ok: true, articles: searchArticles_(p.q || '') });
     if (action === 'body') return json_({ ok: true, body: readBody_(p.no, p.title || '') });
@@ -427,6 +427,10 @@ function audioFolder_() {
 }
 function audioName_(no) { return String(no).replace(/[^0-9A-Za-z_-]/g, '') + '.m4a'; }
 
+// 音声の一覧（Googleドライブの許可がまだでも、記事の読み込みは止めない）
+function audioNosSafe_() {
+  try { return audioNos_(); } catch (err) { console.error('音声の一覧を読めません：' + err); return []; }
+}
 // 音声がある記事の No の一覧
 function audioNos_() {
   var out = [];
