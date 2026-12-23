@@ -9,6 +9,7 @@
  *     メモ → 「メモ」列
  *     保存した記事 → 右はしに足す「保存」列に「🔖保存」
  *   記事リストが作り直されて消えたときは、testRead の下の syncToSheet を ▶実行 すると書き戻せます
+ * - 🎵 Mac mini が作った読み上げの音声ファイルを受け取り、マイドライブの「赤旗キャッチアップ_音声」に置いて、アプリに渡します
  */
 
 var CONFIG = {
@@ -21,6 +22,10 @@ var CONFIG = {
   MAX_DAYS: 400,
   SEARCH_LIMIT: 100,
   SAVED_LIMIT: 300,
+  AUDIO_FOLDER_NAME: '赤旗キャッチアップ_音声',
+  AUDIO_DAYS: 3,        // Mac が音声を作る対象：直近◯日の未読
+  AUDIO_LIMIT: 100,     // 1回に作る最大の件数
+  AUDIO_KEEP_DAYS: 21,  // これより古い音声ファイルはゴミ箱へ
   SAVED_HEADER: '保存',
   SAVED_MARK: '🔖保存'
 };
@@ -56,10 +61,13 @@ function doGet(e) {
     if (action === 'all') {
       var states = readStates_();
       var days = clampDays_(p.days);
-      return json_({ ok: true, days: days, articles: recentArticles_(days, states), states: states });
+      return json_({ ok: true, days: days, articles: recentArticles_(days, states), states: states, audio: audioNos_() });
     }
     if (action === 'search') return json_({ ok: true, articles: searchArticles_(p.q || '') });
     if (action === 'body') return json_({ ok: true, body: readBody_(p.no, p.title || '') });
+    if (action === 'audio') return json_(readAudio_(p.no));
+    if (action === 'audioList') return json_({ ok: true, audio: audioNos_() });
+    if (action === 'audioTodo') return text_(audioTodoTsv_(p.days, p.limit));
     return json_({ ok: false, error: '不明な操作です: ' + action });
   } catch (err) {
     return json_({ ok: false, error: String(err && err.message || err) });
@@ -71,6 +79,7 @@ function doPost(e) {
     var body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     if (body.action === 'save') { saveStates_(body.changes || []); return json_({ ok: true }); }
     if (body.action === 'reset') { resetStates_(); return json_({ ok: true }); }
+    if (body.action === 'putAudio') { putAudio_(body.no, body.data, body.mime); return json_({ ok: true }); }
     return json_({ ok: false, error: '不明な操作です' });
   } catch (err) {
     return json_({ ok: false, error: String(err && err.message || err) });
@@ -79,6 +88,9 @@ function doPost(e) {
 
 function json_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+function text_(s) {
+  return ContentService.createTextOutput(s).setMimeType(ContentService.MimeType.TEXT);
 }
 
 // ---------- 記事リスト ----------
@@ -401,6 +413,86 @@ function resetStates_() {
     sh.getRange(2, 1, last - 1, 6).clearContent();
   } finally {
     lock.releaseLock();
+  }
+}
+
+// ---------- 🎵 音声ファイル（Mac mini が作って送ってくる） ----------
+function audioFolder_() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty('AUDIO_FOLDER_ID');
+  if (id) { try { return DriveApp.getFolderById(id); } catch (e) { /* 作り直す */ } }
+  var f = DriveApp.createFolder(CONFIG.AUDIO_FOLDER_NAME);
+  props.setProperty('AUDIO_FOLDER_ID', f.getId());
+  return f;
+}
+function audioName_(no) { return String(no).replace(/[^0-9A-Za-z_-]/g, '') + '.m4a'; }
+
+// 音声がある記事の No の一覧
+function audioNos_() {
+  var out = [];
+  var it = audioFolder_().getFiles();
+  while (it.hasNext()) {
+    var m = /^([0-9A-Za-z_-]+)\.m4a$/.exec(it.next().getName());
+    if (m) out.push(m[1]);
+  }
+  return out;
+}
+function findAudioFile_(no) {
+  var it = audioFolder_().getFilesByName(audioName_(no));
+  return it.hasNext() ? it.next() : null;
+}
+function putAudio_(no, data, mime) {
+  if (!no || !data) throw new Error('No か音声がありません');
+  var name = audioName_(no);
+  var blob = Utilities.newBlob(Utilities.base64Decode(String(data)), mime || 'audio/mp4', name);
+  var folder = audioFolder_();
+  var old = folder.getFilesByName(name);
+  while (old.hasNext()) old.next().setTrashed(true); // 作り直したときは古い方をゴミ箱へ
+  folder.createFile(blob);
+}
+function readAudio_(no) {
+  var f = no ? findAudioFile_(no) : null;
+  if (!f) return { ok: true, data: null };
+  var blob = f.getBlob();
+  return { ok: true, mime: blob.getContentType() || 'audio/mp4', data: Utilities.base64Encode(blob.getBytes()) };
+}
+
+// Mac に「音声を作ってほしい記事」を渡す（1行1記事：No<TAB>読み上げる文章。段落の切れ目は ¶）
+// 対象：直近◯日の未読＋保存した記事のうち、まだ音声がないもの
+function audioTodoTsv_(daysParam, limitParam) {
+  var days = Math.min(parseInt(daysParam, 10) || CONFIG.AUDIO_DAYS, 30);
+  var limit = Math.min(parseInt(limitParam, 10) || CONFIG.AUDIO_LIMIT, 300);
+  cleanupAudio_();
+  var have = {};
+  audioNos_().forEach(function (n) { have[n] = 1; });
+  var states = readStates_();
+  var list = recentArticles_(days, states).filter(function (a) {
+    var st = states[a.url];
+    var s = st ? st.s : 'unread';
+    return a.no && !have[a.no] && s !== 'read';
+  });
+  // 保存した記事を先に、あとは新しい順
+  list.sort(function (x, y) {
+    var sx = (states[x.url] || {}).s === 'saved' ? 0 : 1, sy = (states[y.url] || {}).s === 'saved' ? 0 : 1;
+    if (sx !== sy) return sx - sy;
+    return x.published_at === y.published_at ? 0 : (x.published_at < y.published_at ? 1 : -1);
+  });
+  var lines = [];
+  for (var i = 0; i < list.length && lines.length < limit; i++) {
+    var a = list[i];
+    var body = readBody_(a.no, a.title) || a.gist || '';
+    // 段落の切れ目は「¶」にして渡す（Mac 側で改行に戻し、そこで少し間をあける）
+    var text = [a.title, a.sub].filter(String).join('。¶') + '。¶' + String(body).replace(/\r?\n+/g, '¶');
+    lines.push(a.no + '\t' + text.replace(/\t/g, ' '));
+  }
+  return lines.join('\n');
+}
+function cleanupAudio_() {
+  var limit = Date.now() - CONFIG.AUDIO_KEEP_DAYS * 86400000;
+  var it = audioFolder_().getFiles();
+  while (it.hasNext()) {
+    var f = it.next();
+    if (f.getDateCreated().getTime() < limit) f.setTrashed(true);
   }
 }
 

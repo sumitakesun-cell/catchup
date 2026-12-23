@@ -323,6 +323,7 @@
             saveRemoteCache(list);
           }
         }
+        if (withArticles && Array.isArray(d.audio)) setAudioList(d.audio);
         if (d.states) mergeStates(d.states);
         sync.error = null; sync.last = Date.now(); store('ak.synced', sync.last);
         return true;
@@ -921,11 +922,89 @@
     p.then(function () { refreshBody(a); });
   }
   // ---------- 🎧 音声で聞く ----------
-  // 本文を読み上げ、聞き終わったら既読にして、次の未読へ自動で進みます
+  // 聞き終わったら既読にして、次の未読へ自動で進みます。
+  // Mac mini が作った音声ファイルがある記事は、それを流します（画面を消しても流れやすい・ロック画面で操作できる）。
+  // ない記事は、端末の読み上げ機能で読みます（画面をつけたまま）。
   var tts = window.speechSynthesis || null;
-  var player = { on: false, paused: false, loading: false, a: null, chunks: [], i: 0, token: 0, lock: null };
+  var player = { on: false, paused: false, loading: false, a: null, chunks: [], i: 0, token: 0, lock: null, mode: 'tts' };
   var RATES = [1, 1.25, 1.5, 2];
   var $player = document.getElementById('player');
+  var audioSet = load('ak.audio', {}); // 音声ファイルがある記事の No
+  var audioCache = {}; // No -> { promise, url }
+  var audioEl = null;
+  var lastTimeRender = 0;
+
+  function hasAudio(a) { return !!(a && a.no && audioSet[a.no]); }
+  function setAudioList(list) {
+    audioSet = {};
+    (list || []).forEach(function (n) { audioSet[String(n)] = 1; });
+    store('ak.audio', audioSet);
+  }
+  function b64ToBytes(b64) {
+    var bin = atob(b64), out = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  // 0.1秒の無音（ボタンを押した瞬間に1回鳴らして、あとから自動で流せるようにする）
+  function silentWav() {
+    var n = 800, buf = new Uint8Array(44 + n), dv = new DataView(buf.buffer);
+    function str(o, s) { for (var i = 0; i < s.length; i++) buf[o + i] = s.charCodeAt(i); }
+    str(0, 'RIFF'); dv.setUint32(4, 36 + n, true); str(8, 'WAVEfmt '); dv.setUint32(16, 16, true);
+    dv.setUint16(20, 1, true); dv.setUint16(22, 1, true); dv.setUint32(24, 8000, true); dv.setUint32(28, 8000, true);
+    dv.setUint16(32, 1, true); dv.setUint16(34, 8, true); str(36, 'data'); dv.setUint32(40, n, true);
+    for (var i = 0; i < n; i++) buf[44 + i] = 128;
+    var s = ''; for (var j = 0; j < buf.length; j++) s += String.fromCharCode(buf[j]);
+    return 'data:audio/wav;base64,' + btoa(s);
+  }
+  function getAudioEl() {
+    if (audioEl) return audioEl;
+    audioEl = new Audio();
+    audioEl.preload = 'auto';
+    audioEl.addEventListener('ended', function () {
+      if (player.on && player.mode === 'audio' && !player.loading) finishArticle();
+    });
+    audioEl.addEventListener('timeupdate', function () {
+      if (player.on && player.mode === 'audio' && Date.now() - lastTimeRender > 900) { lastTimeRender = Date.now(); renderPlayer(); }
+    });
+    audioEl.addEventListener('error', function () {
+      if (!player.on || player.mode !== 'audio' || player.loading || !player.a) return;
+      // 音声ファイルが読めなかったら、読み上げに切りかえる
+      var a = player.a; delete audioCache[a.no];
+      player.mode = 'tts'; startTts(a, player.token);
+    });
+    // ロック画面などで止めた・再開したとき
+    audioEl.addEventListener('pause', function () {
+      if (player.on && player.mode === 'audio' && !player.loading && audioEl.paused && !audioEl.ended && !player.paused) { player.paused = true; renderPlayer(); }
+    });
+    audioEl.addEventListener('play', function () {
+      if (player.on && player.mode === 'audio' && player.paused && !audioEl.paused) { player.paused = false; renderPlayer(); }
+    });
+    return audioEl;
+  }
+  function fetchAudio(a) {
+    var c = audioCache[a.no];
+    if (c) return c.promise;
+    c = audioCache[a.no] = {};
+    c.promise = apiGet('audio', { no: a.no })
+      .then(function (d) {
+        if (!d.data) { delete audioSet[a.no]; return null; }
+        c.url = URL.createObjectURL(new Blob([b64ToBytes(d.data)], { type: d.mime || 'audio/mp4' }));
+        trimAudioCache(a.no);
+        return c.url;
+      })
+      .catch(function () { delete audioCache[a.no]; return null; });
+    return c.promise;
+  }
+  function trimAudioCache(keepNo) {
+    var keys = Object.keys(audioCache).filter(function (k) { return audioCache[k].url; });
+    var cur = player.a && player.a.no;
+    while (keys.length > 6) {
+      var k = keys.shift();
+      if (k === keepNo || k === cur) continue;
+      URL.revokeObjectURL(audioCache[k].url);
+      delete audioCache[k];
+    }
+  }
 
   function jaVoice() {
     if (!tts || !tts.getVoices) return null;
@@ -954,7 +1033,7 @@
     return out.filter(function (s) { return /\S/.test(s); });
   }
   function speakNext(token) {
-    if (token !== player.token || !player.on || player.paused) return;
+    if (token !== player.token || !player.on || player.paused || player.mode !== 'tts') return;
     if (player.i >= player.chunks.length) { finishArticle(); return; }
     var u = new SpeechSynthesisUtterance(player.chunks[player.i]);
     u.lang = 'ja-JP';
@@ -977,19 +1056,49 @@
     var cur = player.a;
     return unreadQueue().filter(function (x) { return x !== cur; })[0] || null;
   }
-  function playArticle(a, keep) {
-    player.token++;
-    var token = player.token;
-    if (!keep) tts.cancel();
-    player.a = a; player.chunks = []; player.i = 0; player.loading = true; player.paused = false;
-    renderPlayer();
+  function prefetchNext() {
+    var n = nextTarget();
+    if (!n) return;
+    if (hasAudio(n)) fetchAudio(n); else fetchBody(n);
+  }
+  function stopOutputs(keepTts) {
+    if (tts && !keepTts) tts.cancel();
+    if (audioEl && !audioEl.paused) audioEl.pause();
+  }
+  function startTts(a, token) {
+    if (!tts || !window.SpeechSynthesisUtterance) { toast('この記事は音声ファイルがなく、この端末は読み上げに対応していません'); finishArticle(); return; }
+    player.loading = true; renderPlayer();
+    requestWakeLock(); // 読み上げは画面がついている間だけ動くので、画面を消さない
     fetchBody(a).then(function (body) {
       if (token !== player.token) return;
       player.loading = false;
-      player.chunks = speechChunks(a, body);
+      player.chunks = speechChunks(a, body); player.i = 0;
       renderPlayer();
       speakNext(token);
-      var n = nextTarget(); if (n) fetchBody(n); // 次の本文を先に読み込んでおく
+      prefetchNext();
+    });
+  }
+  function playArticle(a, keep) {
+    player.token++;
+    var token = player.token;
+    stopOutputs(keep);
+    player.a = a; player.chunks = []; player.i = 0; player.loading = true; player.paused = false;
+    player.mode = hasAudio(a) ? 'audio' : 'tts';
+    updateMediaSession(a);
+    renderPlayer();
+    if (player.mode === 'tts') { startTts(a, token); return; }
+    fetchAudio(a).then(function (url) {
+      if (token !== player.token) return;
+      if (!url) { player.mode = 'tts'; startTts(a, token); return; }
+      player.loading = false;
+      releaseWakeLock(); // 音声ファイルは画面を消しても流れる
+      var el = getAudioEl();
+      el.src = url;
+      el.defaultPlaybackRate = el.playbackRate = prefs.rate || 1;
+      var p = el.play();
+      if (p && p.catch) p.catch(function () { if (token === player.token) { player.paused = true; renderPlayer(); } });
+      renderPlayer();
+      prefetchNext();
     });
   }
   function playNext(keep) {
@@ -998,26 +1107,43 @@
     playArticle(a, keep);
   }
   function startPlayer(from) {
-    if (!tts || !window.SpeechSynthesisUtterance) { toast('この端末は読み上げに対応していません'); return; }
     if (!prefs.api) { toast('先にスプレッドシートと接続してください'); return; }
-    // iPhone はボタンを押した瞬間に1回しゃべらせないと、あとから読み上げられない
-    tts.cancel();
-    var hello = new SpeechSynthesisUtterance('読み上げます');
-    hello.lang = 'ja-JP'; var v = jaVoice(); if (v) hello.voice = v; hello.rate = prefs.rate || 1;
-    tts.speak(hello);
+    var first = from || nextTarget();
+    if (!first) { toast('未読の記事はありません'); return; }
+    if (!hasAudio(first) && (!tts || !window.SpeechSynthesisUtterance)) { toast('この端末は読み上げに対応していません'); return; }
+    // iPhone は「ボタンを押した瞬間」に音を出しておかないと、あとから自動で流せない
+    var el = getAudioEl();
+    try { el.src = silentWav(); var p = el.play(); if (p && p.catch) p.catch(function () {}); } catch (err) { /* noop */ }
+    if (tts && window.SpeechSynthesisUtterance) {
+      tts.cancel();
+      var hello = new SpeechSynthesisUtterance(hasAudio(first) ? '。' : '読み上げます');
+      hello.lang = 'ja-JP'; var v = jaVoice(); if (v) hello.voice = v; hello.rate = prefs.rate || 1;
+      if (hasAudio(first)) hello.volume = 0;
+      tts.speak(hello);
+    }
     player.on = true;
-    requestWakeLock();
+    setupMediaSession();
     if (from) playArticle(from, true);
     else { player.a = null; playNext(true); }
   }
   function stopPlayer() {
-    player.on = false; player.paused = false; player.token++; player.a = null;
+    player.on = false; player.paused = false; player.token++; player.a = null; player.loading = false;
     if (tts) tts.cancel();
+    if (audioEl) { audioEl.pause(); audioEl.removeAttribute('src'); }
     releaseWakeLock();
+    if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = 'none'; navigator.mediaSession.metadata = null; } catch (err) { /* noop */ } }
     renderPlayer();
   }
   function togglePause() {
-    if (!player.on) return;
+    if (!player.on || !player.a) return;
+    if (player.mode === 'audio') {
+      var el = getAudioEl();
+      if (!player.paused) { player.paused = true; el.pause(); }
+      else if (player.loading || !el.src) { playArticle(player.a); return; }
+      else { player.paused = false; var p = el.play(); if (p && p.catch) p.catch(function () {}); }
+      renderPlayer();
+      return;
+    }
     if (!player.paused) { player.paused = true; player.token++; tts.cancel(); releaseWakeLock(); renderPlayer(); return; }
     player.paused = false; requestWakeLock();
     if (!player.chunks.length) { playArticle(player.a); return; }
@@ -1036,8 +1162,31 @@
   function cycleRate() {
     var i = RATES.indexOf(prefs.rate || 1);
     prefs.rate = RATES[(i + 1) % RATES.length]; savePrefs();
-    if (player.on && !player.paused && player.chunks.length) { player.token++; tts.cancel(); speakNext(player.token); }
+    if (player.on && player.mode === 'audio' && audioEl) audioEl.defaultPlaybackRate = audioEl.playbackRate = prefs.rate;
+    else if (player.on && !player.paused && player.chunks.length) { player.token++; tts.cancel(); speakNext(player.token); }
     renderPlayer();
+  }
+  // ロック画面・イヤホンのボタンで操作できるようにする
+  var mediaReady = false;
+  function setupMediaSession() {
+    if (mediaReady || !('mediaSession' in navigator)) return;
+    mediaReady = true;
+    var ms = navigator.mediaSession;
+    function on(name, fn) { try { ms.setActionHandler(name, fn); } catch (err) { /* 対応していない操作 */ } }
+    on('play', function () { if (player.on && player.paused) togglePause(); });
+    on('pause', function () { if (player.on && !player.paused) togglePause(); });
+    on('nexttrack', function () { skipWith('read'); });
+    on('seekbackward', function () { if (audioEl && player.mode === 'audio') audioEl.currentTime = Math.max(0, audioEl.currentTime - 15); });
+    on('seekforward', function () { if (audioEl && player.mode === 'audio') audioEl.currentTime = Math.min(audioEl.duration || 0, audioEl.currentTime + 15); });
+  }
+  function updateMediaSession(a) {
+    if (!('mediaSession' in navigator) || !window.MediaMetadata) return;
+    try {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: a.title, artist: '赤旗' + (pageLabel(a) ? ' ' + pageLabel(a) : ''), album: '赤旗キャッチアップ',
+        artwork: [{ src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png' }]
+      });
+    } catch (err) { /* noop */ }
   }
   function requestWakeLock() {
     try {
@@ -1048,13 +1197,22 @@
     try { if (player.lock) player.lock.release(); } catch (err) { /* noop */ }
     player.lock = null;
   }
+  function mmss(sec) { sec = Math.max(0, Math.floor(sec || 0)); return Math.floor(sec / 60) + ':' + pad(sec % 60); }
   function renderPlayer() {
     if (!$player) return;
     if (!player.on || !player.a) { $player.hidden = true; $player.innerHTML = ''; return; }
-    var a = player.a, n = player.chunks.length;
-    var pct = n ? Math.round(player.i / n * 100) : 0;
+    var a = player.a, pct = 0, state;
+    if (player.mode === 'audio' && audioEl && !player.loading) {
+      var dur = isFinite(audioEl.duration) ? audioEl.duration : 0;
+      pct = dur ? Math.round(audioEl.currentTime / dur * 100) : 0;
+      state = (player.paused ? '一時停止中' : '🎵 音声') + ' ' + mmss(audioEl.currentTime) + (dur ? ' / ' + mmss(dur) : '');
+    } else {
+      var n = player.chunks.length;
+      pct = n ? Math.round(player.i / n * 100) : 0;
+      state = player.loading ? (player.mode === 'audio' ? '音声を読み込み中…' : '本文を読み込み中…') : player.paused ? '一時停止中' : '🔊 読み上げ ' + Math.min(player.i + 1, n) + ' / ' + n;
+    }
     var left = unreadQueue().length;
-    var state = player.loading ? '本文を読み込み中…' : player.paused ? '一時停止中' : '🔊 ' + Math.min(player.i + 1, n) + ' / ' + n;
+    if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = player.paused ? 'paused' : 'playing'; } catch (err) { /* noop */ } }
     $player.hidden = false;
     $player.innerHTML = '<div class="pl-bar"><i style="width:' + pct + '%"></i></div><div class="pl-row">' +
       '<button class="pl-info" data-act="pl-detail"><span class="pl-t">' + esc(a.title) + '</span><span class="pl-s">' + state + '・未読 残り' + left + '件</span></button>' +
@@ -1065,7 +1223,7 @@
       '<button class="pl-btn" data-act="pl-stop" aria-label="やめる">✕</button></div>';
   }
   document.addEventListener('visibilitychange', function () {
-    if (document.visibilityState === 'visible' && player.on && !player.paused) requestWakeLock();
+    if (document.visibilityState === 'visible' && player.on && !player.paused && player.mode === 'tts') requestWakeLock();
   });
 
   function refreshBody(a) {
