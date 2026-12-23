@@ -27,12 +27,13 @@ if [ -z "$API_URL" ]; then log "エラー：API_URL が設定されていませ�
 
 # なめらかな日本語の声を選ぶ（プレミアム → 拡張 → Kyoko → ほかの日本語の声）
 pick_voice() {
-  local list
+  local list v
   list=$("$SAY" -v '?' 2>/dev/null | grep -E '[[:space:]]ja[_-]JP' | sed -E 's/[[:space:]]+ja[_-]JP.*$//')
   [ -z "$list" ] && return
-  echo "$list" | grep -iE 'premium|プレミアム' | head -n 1 && return
-  echo "$list" | grep -iE 'enhanced|拡張' | head -n 1 && return
-  echo "$list" | grep -E '^Kyoko' | head -n 1 && return
+  for pat in 'premium|プレミアム' 'enhanced|拡張' '^Kyoko'; do
+    v=$(echo "$list" | grep -iE "$pat" | head -n 1)
+    if [ -n "$v" ]; then echo "$v"; return; fi
+  done
   echo "$list" | head -n 1
 }
 if [ -z "$VOICE" ]; then VOICE="$(pick_voice | head -n 1)"; fi
@@ -54,14 +55,15 @@ while IFS="$(printf '\t')" read -r no text <&3 || [ -n "${no:-}" ]; do
   [ -z "${no:-}" ] && continue
   if ! [[ "$no" =~ ^[0-9A-Za-z_-]+$ ]]; then continue; fi
   # ¶ を段落の切れ目（空行）にもどすと、そこで少し間があく
-  printf '%s\n' "${text:-}" | perl -pe 's/\x{00B6}/\n\n/g; s/\xC2\xB6/\n\n/g' > "$WORK/t.txt"
+  printf '%s\n' "${text:-}" | perl -pe 's/\xC2\xB6/\n\n/g' > "$WORK/t.txt"
   rm -f "$WORK/a.aiff" "$WORK/a.m4a"
   if [ -n "$VOICE" ]; then
     "$SAY" -v "$VOICE" -r "$RATE" -f "$WORK/t.txt" -o "$WORK/a.aiff" < /dev/null
   else
     "$SAY" -r "$RATE" -f "$WORK/t.txt" -o "$WORK/a.aiff" < /dev/null
   fi
-  if [ ! -s "$WORK/a.aiff" ] || ! "$AFCONVERT" -f m4af -d aac -b 48000 "$WORK/a.aiff" "$WORK/a.m4a" < /dev/null || [ ! -s "$WORK/a.m4a" ]; then
+  # 中身のない（0秒の）音声は送らない
+  if [ "$(wc -c < "$WORK/a.aiff" 2>/dev/null || echo 0)" -lt 8000 ] || ! "$AFCONVERT" -f m4af -d aac -b 48000 "$WORK/a.aiff" "$WORK/a.m4a" < /dev/null || [ ! -s "$WORK/a.m4a" ]; then
     log "No.$no：音声を作れませんでした"; failed=$((failed + 1)); continue
   fi
   { printf '{"action":"putAudio","no":"%s","mime":"audio/mp4","data":"' "$no"; base64 < "$WORK/a.m4a" | tr -d '\n'; printf '"}'; } > "$WORK/body.json"
